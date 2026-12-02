@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import fs from "node:fs/promises";
 import os from "node:os";
+import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { installBinary } from "../src/upgrade/install.ts";
 import upgrade from "../src/cli/commands/upgrade.ts";
@@ -84,6 +85,11 @@ test("upgrade refuses to run while the project lock is present", async () => {
 
 test("upgrade check reports the manifest schema and update availability", async () => {
   const project = await fs.mkdtemp(path.join(os.tmpdir(), "climier-upgrade-check-"));
+  // The fixture manifest must be newer than the package version, otherwise this
+  // test breaks on every release that catches up with the hardcoded value.
+  const current = JSON.parse(await fs.readFile(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "package.json"), "utf8")).version as string;
+  const [major, minor, patch] = current.split(".").map(Number);
+  const newer = `${major}.${minor}.${patch + 1}`;
   const oldDistribution = process.env.CLIMIER_DISTRIBUTION;
   const oldRepository = process.env.CLIMIER_UPDATE_REPOSITORY;
   type BunServeOptions = {
@@ -99,7 +105,7 @@ test("upgrade check reports the manifest schema and update availability", async 
       if (new URL(request.url).pathname !== "/releases/latest/download/manifest.json") return new Response("not found", { status: 404 });
       return Response.json({
         manifest_version: 1,
-        version: "2.0.1",
+        version: newer,
         release_channel: "stable",
         state_schema: 2,
         min_bun: ">=1.4",
@@ -122,7 +128,7 @@ test("upgrade check reports the manifest schema and update availability", async 
       migration_required: result.migration_required,
       checked: result.checked,
     }, {
-      latest_version: "2.0.1",
+      latest_version: newer,
       update_available: true,
       state_schema: 2,
       migration_required: true,
