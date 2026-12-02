@@ -194,7 +194,11 @@ export function createUiApi({ getProject, authorize, readSnapshot, clock = Date.
     throw new TypeError("server http ui: clock must be a function");
   }
 
-  let snapshotCache;
+  // One entry per project, capped so a busy server cannot pin every snapshot
+  // in memory. Keyed by project so two projects polling different revisions no
+  // longer evict each other and re-pay serialization + compression every time.
+  const snapshotCaches = new Map();
+  const MAX_SNAPSHOT_CACHES = 4;
 
   async function load({ request, projectId, now }: UiReadOptions = {}) {
     await authorize(request, { projectId });
@@ -246,13 +250,15 @@ export function createUiApi({ getProject, authorize, readSnapshot, clock = Date.
       return { status: 304, headers: baseHeaders, body: null };
     }
 
-    if (!snapshotCache || snapshotCache.projectId !== projectId || snapshotCache.revision !== revision) {
-      snapshotCache = {
-        projectId,
-        revision,
-        body: Buffer.from(JSON.stringify({ ok: true, result })),
-        compressed: new Map(),
-      };
+    const cached = snapshotCaches.get(projectId);
+    let snapshotCache = cached && cached.revision === revision ? cached : null;
+    if (!snapshotCache) {
+      snapshotCache = { projectId, revision, body: Buffer.from(JSON.stringify({ ok: true, result })), compressed: new Map() };
+      snapshotCaches.delete(projectId);
+      snapshotCaches.set(projectId, snapshotCache);
+      while (snapshotCaches.size > MAX_SNAPSHOT_CACHES) {
+        snapshotCaches.delete(snapshotCaches.keys().next().value);
+      }
     }
     const encoding = selectContentEncoding(headerValue(request, "accept-encoding"));
     let body = snapshotCache.body;

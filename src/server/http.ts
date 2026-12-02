@@ -9,7 +9,8 @@ type AuthStore = { verifyBearer: (token: string) => Promise<boolean>; login: (pa
 type RateLimiter = { assertAllowed: (key: string) => void; recordFailure: (key: string) => void; recordSuccess: (key: string) => void };
 type HttpRequest = { method: string; url?: string; headers: Headers; socket?: { remoteAddress?: string }; once?: (event: string, listener: () => void) => unknown; [Symbol.asyncIterator](): AsyncIterator<Buffer> };
 type HttpResponse = { headersSent: boolean; writableEnded: boolean; destroyed: boolean; writeHead(status: number, headers?: Record<string, string | number>): unknown; flushHeaders?: () => unknown; write(data: string | Buffer): boolean; end(data?: string | Buffer): unknown; destroy(error?: unknown): unknown; once(event: string, listener: (...args: unknown[]) => void): unknown };
-type BaseDependencies = { catalog: Catalog; authStore: AuthStore; openProject: (projectDir: string, options?: { projectId?: string; create?: boolean }) => Promise<Project>; getOperationSource: () => Promise<SourceInput>; loginRateLimiter: RateLimiter };
+type ReadProjectState = (projectDir: string, options?: { includeLog?: boolean }) => Promise<unknown>;
+type BaseDependencies = { catalog: Catalog; authStore: AuthStore; openProject: (projectDir: string, options?: { projectId?: string; create?: boolean }) => Promise<Project>; getOperationSource: () => Promise<SourceInput>; loginRateLimiter: RateLimiter; readProjectState?: ReadProjectState };
 type ServerDependencies = BaseDependencies & { uiApi: ReturnType<typeof createUiApi>; uiEvents: ReturnType<typeof createUiEvents> };
 type OperationSourceOptions = NonNullable<Parameters<typeof createOperationSource>[0]>;
 type MutateFn = NonNullable<OperationSourceOptions["mutate"]>;
@@ -25,7 +26,7 @@ import { createHttpReads } from "./http/reads.ts";
 import { executeTransferRequest, validateTransferRequest } from "./http/transfers.ts";
 import * as readModel from "../read-model/index.ts";
 import { readState, stateFile } from "../storage/state.ts";
-import { readSqliteChangesSince } from "../storage/sqlite/store.ts";
+import { readSqliteChangesSince, readSqliteRevision } from "../storage/sqlite/store.ts";
 import { initState } from "../kernel/state-operations.ts";
 import { withAuthorizedProject } from "./auth/project-scope.ts";
 import { createLoginRateLimiter, loginClientAddress } from "./auth/login-rate-limiter.ts";
@@ -44,6 +45,47 @@ const reads = createHttpReads({
   deps: readModel as unknown as Record<string, (args?: unknown) => unknown>,
   clock: Date.now,
 });
+
+// Reading the SQLite state materializes every node, edge, and log row for the
+// project. A UI poll or a batch of agent reads repeats that full read even when
+// nothing changed, so the server caches the last state per project. The SQLite
+// revision is a cheap single-row read, so the entry is revalidated before use:
+// any mutation bumps the revision and the stale entry is replaced.
+const MAX_CACHED_STATES = 8;
+
+function readProjectState(projectDir: string, dependencies: BaseDependencies, options?: { includeLog?: boolean }) {
+  return dependencies.readProjectState ? dependencies.readProjectState(projectDir, options) : readState(projectDir, options);
+}
+
+function createStateCache() {
+  // One entry per project, holding the current revision only: keeping the
+  // previous revisions would pin the old full state next to the new one, which
+  // is exactly the memory this cache exists to save.
+  const entries = new Map();
+  return async function cachedProjectState(projectDir, options) {
+    const includeLog = options?.includeLog !== false;
+    const file = stateFile(projectDir);
+    const revision = await readSqliteRevision(file);
+    const cached = entries.get(file);
+    // A cache entry built without the log has log: [] (not undefined), so the
+    // presence flag must be recorded explicitly or /read/log would serve an
+    // empty log from a status-warmed entry.
+    if (cached !== undefined && cached.revision === revision && (includeLog === false || cached.hasLog)) {
+      return cached.snapshot;
+    }
+    // Routes that never read the audit log (status, context, show, search) skip
+    // it: on the reference project the log is ~45% of the materialized state.
+    const snapshot = await readState(projectDir, { includeLog });
+    entries.delete(file);
+    if (snapshot !== null) {
+      entries.set(file, { revision, snapshot, hasLog: snapshot.log !== undefined && snapshot.log !== null && includeLog !== false });
+      while (entries.size > MAX_CACHED_STATES) {
+        entries.delete(entries.keys().next().value);
+      }
+    }
+    return snapshot;
+  };
+}
 
 function validateServerDependencies({ catalog, openProject, getOperationSource, authStore }: BaseDependencies) {
   if (!catalog || typeof catalog.resolveProject !== "function"
@@ -76,8 +118,8 @@ async function authorizeUiRequest(request: HttpRequest, authStore: AuthStore) {
   }
 }
 
-async function listProjectSummary(project: Project) {
-  const snapshot = await readState(project.projectDir);
+async function listProjectSummary(project: Project, dependencies: BaseDependencies) {
+  const snapshot = await readProjectState(project.projectDir, dependencies, { includeLog: false });
   if (!snapshot) {
     return {
       project_id: project.source_project_id,
@@ -101,7 +143,7 @@ async function listProjectSummary(project: Project) {
 
 async function listProjectSummaries(dependencies: BaseDependencies) {
   const projects = await dependencies.catalog.listProjects();
-  return Promise.all(projects.map((project) => listProjectSummary(project)));
+  return Promise.all(projects.map((project) => listProjectSummary(project, dependencies)));
 }
 
 async function getUiProject(projectId: string, dependencies: BaseDependencies): Promise<Project> {
@@ -117,7 +159,7 @@ function createRemoteUiApi(dependencies: BaseDependencies) {
   return createUiApi({
     authorize: (request) => authorizeUiRequest(request as HttpRequest, dependencies.authStore),
     getProject: (projectId) => getUiProject(projectId, dependencies),
-    readSnapshot: ({ projectDir }) => readState(projectDir),
+    readSnapshot: ({ projectDir }) => readProjectState(projectDir, dependencies),
     clock: Date.now,
   });
 }
@@ -126,7 +168,7 @@ function createRemoteUiEvents(dependencies: BaseDependencies) {
   return createUiEvents({
     authorize: (request) => authorizeUiRequest(request as HttpRequest, dependencies.authStore),
     getProject: (projectId) => getUiProject(projectId, dependencies),
-    readSnapshot: ({ projectDir }) => readState(projectDir),
+    readSnapshot: ({ projectDir }) => readProjectState(projectDir, dependencies),
     resolveState: ({ projectDir }: { projectDir: string }) => stateFile(projectDir),
     protocolVersion: PROTOCOL_VERSION,
   });
@@ -412,7 +454,10 @@ async function sendRouteResult({ response, route, matched, body, query, project,
     await sendChangesResult(response, project, query.since);
     return;
   }
-  const snapshot = await readState(project.projectDir);
+  const kind = (matched.read as { kind?: string } | null)?.kind;
+  // Only these routes project the audit log into their result.
+  const needsLog = kind === "log" || kind === "history" || kind === "state" || kind === "changes" || kind === undefined;
+  const snapshot = await readProjectState(project.projectDir, dependencies, { includeLog: needsLog });
   if (!snapshot) {
     throw httpError("STATE_NOT_INITIALIZED", "server http: project state is not initialized", undefined, 409);
   }
@@ -617,12 +662,14 @@ export function createRemoteApiServer({
       loadPolicy: selectPolicy,
       authorize: authorizeAction,
     });
+  const readProjectStateCache = createStateCache();
   const dependencies: BaseDependencies & Partial<Pick<ServerDependencies, "uiApi" | "uiEvents">> = {
     catalog: catalog!,
     authStore: authStore!,
     openProject: openProjectDependency,
     getOperationSource,
     loginRateLimiter,
+    readProjectState: readProjectStateCache,
   };
   validateServerDependencies(dependencies);
   dependencies.uiApi = createRemoteUiApi(dependencies);
