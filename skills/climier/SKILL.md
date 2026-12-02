@@ -5,7 +5,7 @@ description: Use this skill to operate the Climier task DAG through the `climier
 
 # climier — task DAG CLI
 
-Climier is the DAG coordination layer for tracked work in a project. By default, state lives at `~/.climier/projects/<project_id>/tasks.json` (machine-local, NOT in the repo and NOT under git's purview); a project may instead declare a remote backend in `.climier.json`. The repo only commits `.climier.json`, which pins the `<project_id>` and, optionally, the backend that resolves its state. Storage is a graph of `nodes` (tasks, gates, knowledge) and typed `edges` (`BLOCKS`, `SUPERSEDES`, `DERIVED_FROM`).
+Climier is the DAG coordination layer for tracked work in a project. By default, state lives in a machine-local SQLite database at `~/.climier/projects/<project_id>/state.sqlite` (NOT in the repo and NOT under git's purview); a project may instead declare a remote backend in `.climier.json`. The repo only commits `.climier.json`, which pins the `<project_id>` and, optionally, the backend that resolves its state. Storage is a graph of `nodes` (tasks, gates, knowledge) and typed `edges` (`BLOCKS`, `SUPERSEDES`, `DERIVED_FROM`).
 
 This skill covers **using the CLI to read and curate the graph**. Executing a task — claim, worktree, implementation, review, lifecycle, commit, merge, and cleanup — is owned by the external `climier-flow` runner and its `climier_flow` Pi tool; use the `climier-flow` skill for that. Climier remains the source of truth for the DAG and its curation.
 
@@ -19,7 +19,7 @@ This skill covers **using the CLI to read and curate the graph**. Executing a ta
 
 ## The rules (read first, never violate)
 
-1. **Never edit the live state file by hand.** That is `~/.climier/projects/<project_id>/tasks.json` for the local backend, or the server for a remote backend. Use Climier commands; the state is owned by the script.
+1. **Never edit the live state by hand.** That is the project's SQLite state under `~/.climier/projects/<project_id>/state.sqlite` for the local backend, or the server for a remote backend. Use Climier commands; the state is owned by the script.
 2. **Identify yourself with `--as <agent-id>` on every mutating command.** Use a stable id (e.g. `claude-auth`, `pi-frontend`).
 3. **Never use `resolve` to close a task.** `resolve` is for gates and requires `--choice` and `--rationale`.
 4. **Read the scoped knowledge and gate resolutions that `context` shows you.** They are domain traps the team has already paid for; ignore them at your own risk.
@@ -111,12 +111,12 @@ Execution of a ready task is not a Climier command; it is launched through the `
 ## Storage
 
 - `<project-root>/.climier.json` — the repo-committed file pinning the `project_id` (and, optionally, the backend).
-- `~/.climier/projects/<project_id>/tasks.json` — the **local** state file. NOT in the repo. NOT under git's purview. This is the default backend.
+- `~/.climier/projects/<project_id>/state.sqlite` — the **local** state database (SQLite, canonical schema 1). NOT in the repo. NOT under git's purview. This is the default backend. JSON is written only by the explicit `state export`, `state migrate`, and `restore` workflows.
 - `.climier.json` is the only file climier-related in the repo. The state file is machine-local; backups are the operator's responsibility.
-- If `.climier.json` declares `backend: { "type": "remote", "url": "..." }`, the state lives on that server and the CLI routes every read and mutation there. Do not assume a local `tasks.json` exists; inspect `.climier.json` first.
+- If `.climier.json` declares `backend: { "type": "remote", "url": "..." }`, the state lives on that server and the CLI routes every read and mutation there. Do not assume a local state database exists; inspect `.climier.json` first.
 - Multiple machines with the same repo checkout share the `.climier.json` but each have their own state file (this is by design — agents are local processes, state is the shared truth on the host that runs them).
 
-State shape: `{ version: 1, fence_generation, revision, initiatives, nodes, edges, log }`. `revision` is the optimistic-concurrency fence used by `--if-revision`; a ledger beside the state file records it.
+Canonical state shape (rows in SQLite, `PRAGMA user_version` tracks the internal layout): `{ version: 1, revision, initiatives, nodes, edges, log }`. Mutations commit state, log entry, and project revision atomically in one SQLite transaction (`BEGIN IMMEDIATE`, `busy_timeout`). `revision` is the optimistic-concurrency fence used by `--if-revision`. The SQLite layout upgrades in place, one way, when a newer build opens an older database.
 
 - `nodes`: tasks (resolvable labor), gates (resolvable decisions/approvals/external deps/research), knowledge (durable facts).
 - `edges`: typed (`BLOCKS`, `SUPERSEDES`, `DERIVED_FROM`). Only `BLOCKS` affects readiness — `to` is blocked by `from`. The CLI surfaces `BLOCKS` from the dependent's POV as `--blocked-by`: `--blocked-by G-y` means "this node is blocked by G-y", and stores the canonical edge `{from: "G-y", to: <this node>, type: "BLOCKS"}`.
@@ -136,7 +136,7 @@ curl -fsSL https://github.com/codefensory/climier/releases/latest/download/insta
 
 From a checkout without installing, run `bun bin/climier.ts` in place of `climier`.
 
-If `~/.climier/projects/<project_id>/tasks.json` does not exist yet (no agent has run `init` from this repo on this machine):
+If the project's local state (`~/.climier/projects/<project_id>/state.sqlite`) does not exist yet (no agent has run `init` from this repo on this machine):
 
 ```bash
 # canonical schema 1 state
@@ -231,7 +231,7 @@ Every command prints a single JSON value to stdout. There is no `--json` flag an
 
 | Command | Purpose | Requires `--as` |
 |---|---|---|
-| `status [--initiative X] [--kind task\|gate\|knowledge] [--status X] [--domain X] [--claimed-by X] [--stale-ms N] [--limit N] [--all]` | Global view: `summary` (ready/in_progress/submitted/blocked/backlog/open_gates/active_knowledge), task buckets, open gates, stale-claim alerts. `--all` adds done/canceled/resolved/superseded/deprecated. | no |
+| `status [--initiative X] [--kind resolvable\|knowledge] [--status X] [--domain X] [--claimed-by X] [--stale-ms N] [--limit N] [--all]` | Global view: `summary` (ready/in_progress/submitted/blocked/backlog/open_gates/active_knowledge), task buckets, open gates, stale-claim alerts. `--all` adds done/canceled/resolved/superseded/deprecated. | no |
 | `context <id> [--as <agent>] [--staleMs N]` | Agent-first view: `node`, `derived_status`, `revision`, `claim`, `blocking[]`, `knowledge[]` (scoped), `informing[]`, `alerts[]`, `allowed_actions[]`. `--staleMs` is camelCase here; `status` uses `--stale-ms`. | no |
 | `show <id>` | Print the raw node by id. Returns `{ type, node }`. | no |
 | `history <id> [--limit N]` | Log entries that reference a node. | no |
@@ -299,7 +299,7 @@ climier restore <snapshot-id> --as <agent>
 
 There is no per-mutation history: `snapshots` only holds `init --force`, corrupt-recovery, and pre-restore captures. A valid-but-wrong mutation is not reverted for you; correct it with `update`, `reopen`, `cancel`, or `remove-edge`, and keep your own backups if you need point-in-time recovery.
 
-Last resort, only for an unrecoverable file: back up `~/.climier/projects/<project_id>/tasks.json` by hand, then `climier init --force --as <agent>`. That is a deliberate reset: nodes, edges, and log are discarded, and it captures a snapshot first, so the discarded file stays recoverable. Unreadable JSON (a parse error) is the only thing `init` repairs without `--force`.
+Last resort, only for an unrecoverable state: back up the project's state directory under `~/.climier/projects/<project_id>/` by hand, then `climier init --force --as <agent>`. That is a deliberate reset: nodes, edges, and log are discarded, and it captures a snapshot first, so the discarded file stays recoverable. Unreadable JSON (a parse error) is the only thing `init` repairs without `--force`.
 
 ## Common pitfalls
 
