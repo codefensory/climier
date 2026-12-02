@@ -3,6 +3,35 @@
 All notable changes to this project are documented here. The format follows
 Keep a Changelog.
 
+## [2.0.1] - 2026-12-02
+
+### Performance
+
+- **server:** cache the materialized state per project and revision ([d0d0071](https://github.com/codefensory/climier/commit/d0d0071))
+
+Every read materialized all nodes, edges, and log rows for the project, and a UI
+poll or a batch of agent reads repeated that full read even when nothing changed.
+The server now keeps one state per project, revalidated against the SQLite
+revision (a single-row read) before every use: a mutation bumps the revision and
+the stale entry is replaced, so no read is served stale. Routes that never project
+the audit log (`status`, `context`, `show`, `search`, `initiatives`, the project
+catalog) load the state without it, which is roughly 45% of the materialized
+state on the reference project.
+
+The UI snapshot cache was a single shared variable, so two projects evicted each
+other and every revision re-serialized and re-brotli'd the whole snapshot. It is
+now one entry per project, capped.
+
+Measured on a copy of the reference project (826 nodes, 6.5k log entries):
+`/read/status` 19.2 ms → 1.5 ms, `/ui/snapshot` 44.2 ms → 20.7 ms, 24 concurrent
+agent readers 54 rps → 863 rps, RSS with three projects 256 MB → 178 MB. On a
+server with three projects and a 150 s soak: 1,880 requests with no errors, RSS
+282–308 MB and a 570 MB peak (previously 2.86 GB resident with a 3.02 GB peak).
+
+### Documentation
+
+- **skill:** the climier skill describes the SQLite state store instead of `tasks.json` ([268327a](https://github.com/codefensory/climier/commit/268327a))
+
 ## [2.0.0] - 2026-10-27
 
 ### Features
